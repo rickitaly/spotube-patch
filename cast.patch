@@ -152,10 +152,10 @@ index ed4732f..4db852d 100644
          currentPlaylist.clear()
 diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt
 new file mode 100644
-index 0000000..2e077e7
+index 0000000..db60518
 --- /dev/null
 +++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,588 @@
 +/*
 + * Copyright (C) 2026 Kingkor Roy Tirtho and Spotube Contributors
 + *
@@ -573,7 +573,7 @@ index 0000000..2e077e7
 +                        val wanted = player().playWhenReady
 +                        if (wanted != autoplay) if (wanted) client.play() else client.pause()
 +                    } else {
-+                        loadFailed("speaker status ${result.status.statusCode}")
++                        loadFailed("speaker status ${result.status.statusCode}", bySpeaker = true)
 +                    }
 +                }
 +            } catch (e: CancellationException) {
@@ -584,8 +584,11 @@ index 0000000..2e077e7
 +        }
 +    }
 +
-+    private fun loadFailed(reason: String) {
-+        logger.w { "The speaker could not load the track: $reason" }
++    private fun loadFailed(reason: String, bySpeaker: Boolean = false) {
++        val relay = relay
++        // The speaker was given an address on this phone and never showed up: a network problem.
++        val unreachable = bySpeaker && relay != null && !relay.reached
++        logger.w { "The speaker could not load the track: $reason (reached this phone: ${relay?.reached})" }
 +        loading = false
 +        // tick() tries again while the phone's player goes on.
 +        loadedUrl = null
@@ -595,14 +598,18 @@ index 0000000..2e077e7
 +        if (failures >= MAX_FAILURES) {
 +            failures = 0
 +            player().pause()
-+            toast("The speaker couldn't play this track")
++            toast(when {
++                unreachable -> "The speaker can't reach this phone at ${relay?.address}. Check the network or firewall"
++                bySpeaker -> "The speaker couldn't play this track"
++                else -> "Couldn't prepare this track for the speaker"
++            })
 +        }
 +    }
 +
 +    /** The speaker's address for [url] and its content type. */
 +    private fun publish(relay: CastRelay, url: String): Pair<String, String> {
 +        if (proxiedTrackId(url) != null) {
-+            val type = CastRelay.contentTypeOf(url) ?: throw IOException("No stream for this track")
++            val type = CastRelay.contentTypeOf(url)
 +            return relay.publish(url) to type
 +        }
 +        val uri = Uri.parse(url)
@@ -662,7 +669,7 @@ index 0000000..2e077e7
 +        }
 +        if (remote.playerState == MediaStatus.PLAYER_STATE_IDLE && remote.idleReason == MediaStatus.IDLE_REASON_ERROR &&
 +            exo.playWhenReady && now() - lastCommandAt > STATUS_LAG_MS) {
-+            loadFailed("playback error on the speaker")
++            loadFailed("playback error on the speaker", bySpeaker = true)
 +            return
 +        }
 +        if (remote.isPlaying && remoteHasCurrent()) failures = 0
@@ -789,10 +796,10 @@ index 0000000..c35b8e6
 +}
 diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt
 new file mode 100644
-index 0000000..844a6ef
+index 0000000..03a50b2
 --- /dev/null
 +++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,347 @@
 +/*
 + * Copyright (C) 2026 Kingkor Roy Tirtho and Spotube Contributors
 + *
@@ -819,6 +826,7 @@ index 0000000..844a6ef
 +import java.io.OutputStream
 +import java.net.HttpURLConnection
 +import java.net.InetAddress
++import java.net.InetSocketAddress
 +import java.net.Proxy
 +import java.net.ServerSocket
 +import java.net.Socket
@@ -835,14 +843,15 @@ index 0000000..844a6ef
 +/**
 + * Lets a Cast speaker play what the playback proxy serves, without opening that proxy to the network.
 + *
-+ * Runs only while casting, on this phone's Wi-Fi address and a random port, and answers only urls
++ * Runs only while casting, on this phone's Wi-Fi address and [PORT] (a fixed one, so that firewalls
++ * between the phone and a speaker can allow it; any other if it is taken), and answers only urls
 + * that start with a random [token]: read-only copies of the proxy's track urls, and the local files
 + * given to [publishFile]. Manifests are rewritten so that their segments come through here too.
 + */
 +internal class CastRelay(address: InetAddress, private val log: (String) -> Unit) {
 +    private val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
 +        .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
-+    private val server = ServerSocket(0, 50, address)
++    private val server = bind(address)
 +    private val origin = "http://${address.hostAddress}:${server.localPort}"
 +    private val clients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
 +    private val files = ConcurrentHashMap<String, CastFile>()
@@ -852,6 +861,14 @@ index 0000000..844a6ef
 +
 +    @Volatile
 +    private var closed = false
++
++    /** Whether a speaker ever got through to this phone. */
++    @Volatile
++    var reached = false
++        private set
++
++    /** Where speakers connect to, for messages. */
++    val address: String = "${address.hostAddress}:${server.localPort}"
 +
 +    /** Scheme, host and port of the playback proxy, from the last [publish]ed url. */
 +    @Volatile
@@ -867,6 +884,8 @@ index 0000000..844a6ef
 +                    break
 +                }
 +                clients += client
++                if (!reached) log("A speaker reached this phone")
++                reached = true
 +                try {
 +                    workers.execute { serve(client) }
 +                } catch (_: Exception) {
@@ -1048,6 +1067,28 @@ index 0000000..844a6ef
 +    }
 +
 +    companion object {
++        /** For firewall rules: speakers connect to this TCP port. */
++        const val PORT = 48474
++
++        private fun bind(address: InetAddress): ServerSocket =
++            try {
++                listen(address, PORT)
++            } catch (_: IOException) {
++                listen(address, 0)
++            }
++
++        private fun listen(address: InetAddress, port: Int): ServerSocket {
++            val socket = ServerSocket()
++            try {
++                socket.reuseAddress = true
++                socket.bind(InetSocketAddress(address, port), 50)
++            } catch (e: IOException) {
++                runCatching { socket.close() }
++                throw e
++            }
++            return socket
++        }
++
 +        private const val FILE_PATH = "file"
 +        private val MEDIA_PATHS = listOf("stream", "manifest", "dash", "segment")
 +        private val FORWARDED_HEADERS = listOf("Content-Length", "Content-Range", "Accept-Ranges")
@@ -1060,11 +1101,17 @@ index 0000000..844a6ef
 +        /** Finding a track's stream can take the proxy a while. */
 +        private const val READ_TIMEOUT_MS = 60_000
 +
-+        /** The content type [url] of the playback proxy will be served as, or null if it can't be played. */
-+        fun contentTypeOf(url: String): String? {
-+            val connection = open(url, "HEAD", null)
++        /**
++         * The content type [url] of the playback proxy is served as. Asks for the first bytes instead of
++         * using HEAD: the proxy leaves the type out of its HEAD answers for tracks it hasn't cached.
++         */
++        fun contentTypeOf(url: String): String {
++            val connection = open(url, "GET", "bytes=0-1")
 +            return try {
-+                if (connection.responseCode in 200..299) connection.contentType?.substringBefore(';')?.trim() else null
++                val status = connection.responseCode
++                if (status !in 200..299) throw IOException("The playback proxy answered $status")
++                connection.contentType?.substringBefore(';')?.trim()?.takeIf { it.isNotEmpty() }
++                    ?: throw IOException("The playback proxy gave no content type")
 +            } finally {
 +                connection.disconnect()
 +            }
