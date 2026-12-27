@@ -1,6 +1,7 @@
-# Builds Spotube 6.3.0 for Android with the made-for-kids fix from
-# https://github.com/TeamNewPipe/NewPipeExtractor/pull/1597
-# Put this file in your own GitHub repository as .github/workflows/build-spotube.yml
+# Builds Spotube 6.3.0 for Android with:
+#  - the made-for-kids fix from https://github.com/TeamNewPipe/NewPipeExtractor/pull/1597
+#  - Google Cast support, from cast.patch at the top level of your repository
+# This file goes in your own GitHub repository as .github/workflows/build-spotube.yml
 name: Build patched Spotube
 
 on:
@@ -14,6 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Get cast.patch from this repository
+        uses: actions/checkout@v7
+        with:
+          path: mine
+          persist-credentials: false
+
       - name: Get Spotube 6.3.0
         uses: actions/checkout@v7
         with:
@@ -65,32 +72,47 @@ jobs:
           grep -q '^newpipeextractor = "v0.27.1-kids"' gradle/libs.versions.toml
           grep -q '"net.newpipe:extractor"' gradle/libs.versions.toml
 
-      - name: Create a throwaway signing key
-        working-directory: spotube/composeApp
+      - name: Add Google Cast support
+        working-directory: spotube
+        run: git apply --verbose "$GITHUB_WORKSPACE/mine/cast.patch"
+
+      # Kept between builds, so that a new build installs over the last one
+      - name: Get the signing key of earlier builds
+        uses: actions/cache@v6
+        with:
+          path: signing
+          key: spotube-signing-key
+
+      - name: Set up signing
         run: |
-          PASS=$(openssl rand -hex 16)
+          mkdir -p signing
+          if [ ! -f signing/key.jks ]; then
+            openssl rand -hex 16 > signing/pass
+            keytool -genkeypair -keystore signing/key.jks -storepass "$(cat signing/pass)" -keypass "$(cat signing/pass)" -alias build -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Personal Spotube build"
+          fi
+          PASS=$(cat signing/pass)
           echo "::add-mask::$PASS"
-          keytool -genkeypair -keystore "$PWD/build-key.jks" -storepass "$PASS" -keypass "$PASS" -alias build -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Personal Spotube build"
-          printf '\nrelease.signing.storeFile=%s\nrelease.signing.storePassword=%s\nrelease.signing.keyAlias=build\nrelease.signing.keyPassword=%s\n' "$PWD/build-key.jks" "$PASS" "$PASS" >> local.properties
+          printf '\nrelease.signing.storeFile=%s\nrelease.signing.storePassword=%s\nrelease.signing.keyAlias=build\nrelease.signing.keyPassword=%s\n' "$PWD/signing/key.jks" "$PASS" "$PASS" >> spotube/composeApp/local.properties
 
       - name: Build the APK
         working-directory: spotube
         run: |
           chmod +x gradlew
-          ./gradlew :composeApp:assembleNightlyRelease -Pnightly=true -PbuildNumber=50
+          ./gradlew :composeApp:assembleNightlyRelease -Pnightly=true -PbuildNumber=$((50 + GITHUB_RUN_NUMBER))
 
-      - name: Check the fix is inside the APK
+      - name: Check both changes are inside the APK
         run: |
           APK=$(find spotube/composeApp/build/outputs/apk -path '*elease*' -name '*.apk' -type f | head -1)
           test -n "$APK"
           mkdir dex
           unzip -q "$APK" 'classes*.dex' -d dex
           grep -qa 'IOS_PRODUCER' dex/*.dex
-          cp "$APK" Spotube-6.3.0-kids-fix.apk
+          grep -qa 'CastRelay' dex/*.dex
+          cp "$APK" Spotube-6.3.0-cast.apk
 
       - name: Upload the APK
         uses: actions/upload-artifact@v7
         with:
-          name: Spotube-kids-fix
-          path: Spotube-6.3.0-kids-fix.apk
+          name: Spotube-cast
+          path: Spotube-6.3.0-cast.apk
           if-no-files-found: error
