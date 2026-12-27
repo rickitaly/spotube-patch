@@ -1,0 +1,1351 @@
+diff --git a/composeApp/build.gradle.kts b/composeApp/build.gradle.kts
+index 0648e90..935b1fc 100644
+--- a/composeApp/build.gradle.kts
++++ b/composeApp/build.gradle.kts
+@@ -335,6 +335,7 @@ kotlin {
+                 implementation(libs.media3.exoplayer.dash)
+                 implementation(libs.media3.exoplayer.hls)
+                 implementation(libs.media3.session)
++                implementation(libs.play.services.cast.framework)
+             }
+         }
+         val iosMain by creating {
+diff --git a/composeApp/src/androidMain/AndroidManifest.xml b/composeApp/src/androidMain/AndroidManifest.xml
+index e70f322..baedb4f 100644
+--- a/composeApp/src/androidMain/AndroidManifest.xml
++++ b/composeApp/src/androidMain/AndroidManifest.xml
+@@ -25,6 +25,8 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
++    <!-- Keeps Wi-Fi awake while a Cast speaker loads music from this phone -->
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+     <uses-permission
+         android:name="android.permission.NEARBY_WIFI_DEVICES"
+@@ -51,6 +53,10 @@
+             android:name="com.google.android.gms.car.application"
+             android:resource="@xml/automotive_app_desc" />
+ 
++        <meta-data
++            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
++            android:value="org.spotube.spotube.core.audioplayer.cast.CastOptionsProvider" />
++
+         <activity
+             android:name=".MainActivity"
+             android:exported="true">
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/MainActivity.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/MainActivity.kt
+index e8f0437..3a9f774 100644
+--- a/composeApp/src/androidMain/kotlin/org/spotube/spotube/MainActivity.kt
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/MainActivity.kt
+@@ -19,9 +19,11 @@ package org.spotube.spotube
+ 
+ import android.content.Intent
+ import android.os.Bundle
++import android.view.KeyEvent
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
++import org.spotube.spotube.core.audioplayer.cast.CastBridge
+ import org.spotube.spotube.core.deeplink.ExternalUriHandler
+ import org.spotube.spotube.core.newpipe.NewPipeDownloader
+ import org.spotube.spotube.core.paths.Paths
+@@ -45,6 +47,10 @@ class MainActivity : ComponentActivity() {
+         }
+     }
+ 
++    /** While casting, the volume keys change the speaker. */
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
++        CastBridge.instance?.handleKey(event) == true || super.dispatchKeyEvent(event)
++
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+         intent.dataString?.let(ExternalUriHandler::onNewUri)
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/AudioPlayer.android.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/AudioPlayer.android.kt
+index ed4732f..4db852d 100644
+--- a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/AudioPlayer.android.kt
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/AudioPlayer.android.kt
+@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap
+ import androidx.media3.exoplayer.ExoPlayer
+ import androidx.media3.exoplayer.audio.AudioSink
+ import androidx.media3.exoplayer.audio.DefaultAudioSink
++import org.spotube.spotube.core.audioplayer.cast.CastBridge
+ import org.spotube.spotube.core.audioplayer.crossfade.CROSSFADE_HAND_OVER
+ import org.spotube.spotube.core.audioplayer.crossfade.CrossfadeSupport
+ import org.spotube.spotube.core.audioplayer.output.AndroidAudioOutputs
+@@ -108,7 +109,8 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+      * the decoded audio ([EqualizerAudioProcessor]) because some devices ignore the output volume.
+      */
+     private fun outputVolume(): Float =
+-        (userVolume * if (isDucked) DUCK_VOLUME_MULTIPLIER else 1f).coerceIn(0f, 1f)
++        if (cast.silencesPhone) 0f
++        else (userVolume * if (isDucked) DUCK_VOLUME_MULTIPLIER else 1f).coerceIn(0f, 1f)
+ 
+     private fun applyVolume() {
+         appliedVolume = outputVolume()
+@@ -121,6 +123,8 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+         scope.launch {
+             if (disposed) return@launch
++            // Other sounds on this phone don't disturb a speaker elsewhere.
++            if (cast.silencesPhone && focusChange != AudioManager.AUDIOFOCUS_GAIN) return@launch
+             when (focusChange) {
+                 AudioManager.AUDIOFOCUS_GAIN -> {
+                     isDucked = false
+@@ -264,7 +268,20 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+ 
+     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+ 
+-    private val androidOutputs = AndroidAudioOutputs(audioManager, scope) { device ->
++    private val cast: CastBridge = CastBridge(
++        context = appContext,
++        scope = scope,
++        player = { exoPlayer },
++        resume = { scope.launch { play() } },
++        onChanged = ::onCastChanged)
++
++    private fun onCastChanged() {
++        if (disposed) return
++        applyVolume()
++        androidOutputs.refresh()
++    }
++
++    private val androidOutputs: AndroidAudioOutputs = AndroidAudioOutputs(audioManager, scope, cast) { device ->
+         exoPlayer.setPreferredAudioDevice(device)
+     }
+ 
+@@ -368,13 +385,15 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+ 
+             override fun onVolumeChanged(volume: Float) {
+                 // Our own ducking isn't the user's volume.
+-                if (!isDucked && volume != appliedVolume) {
++                if (!cast.silencesPhone && !isDucked && volume != appliedVolume) {
+                     userVolume = volume
+                     _volume.tryEmit(volume)
+                 }
+             }
+         })
+ 
++        scope.launch { if (!disposed) cast.start() }
++
+         scope.launch {
+             while (isActive && !disposed) {
+                 _position.tryEmit(exoPlayer.currentPosition.milliseconds)
+@@ -710,6 +729,10 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+     actual override suspend fun setVolume(volume: Float) {
+         withContext(Dispatchers.Main) {
+             val clamped = volume.coerceIn(0f, 1f)
++            if (cast.silencesPhone) {
++                cast.setVolume(clamped)
++                return@withContext
++            }
+             userVolume = clamped
+             applyVolume()
+             _volume.tryEmit(clamped)
+@@ -1007,6 +1030,7 @@ actual class AudioPlayer actual constructor(context: Any) : AudioPlayerInterface
+     actual override fun dispose() {
+         disposed = true
+         abandonAudioFocus()
++        cast.close()
+         androidOutputs.close()
+         exoPlayer.release()
+         currentPlaylist.clear()
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt
+new file mode 100644
+index 0000000..2e077e7
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastBridge.kt
+@@ -0,0 +1,581 @@
++/*
++ * Copyright (C) 2026 Kingkor Roy Tirtho and Spotube Contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.spotube.spotube.core.audioplayer.cast
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.net.Uri
++import android.net.wifi.WifiManager
++import android.view.KeyEvent
++import android.webkit.MimeTypeMap
++import android.widget.Toast
++import androidx.media3.common.Player
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.mediarouter.media.MediaRouteSelector
++import androidx.mediarouter.media.MediaRouter
++import co.touchlab.kermit.Logger
++import com.google.android.gms.cast.CastMediaControlIntent
++import com.google.android.gms.cast.MediaInfo
++import com.google.android.gms.cast.MediaLoadRequestData
++import com.google.android.gms.cast.MediaMetadata
++import com.google.android.gms.cast.MediaSeekOptions
++import com.google.android.gms.cast.MediaStatus
++import com.google.android.gms.cast.framework.CastContext
++import com.google.android.gms.cast.framework.CastSession
++import com.google.android.gms.cast.framework.SessionManagerListener
++import com.google.android.gms.cast.framework.media.RemoteMediaClient
++import com.google.android.gms.common.images.WebImage
++import java.io.File
++import java.io.IOException
++import java.net.Inet4Address
++import java.net.InetAddress
++import java.util.concurrent.Executors
++import kotlin.math.abs
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import org.spotube.spotube.core.audioplayer.output.AudioOutput
++import org.spotube.spotube.core.audioplayer.output.AudioOutputKind
++import org.spotube.spotube.core.server.proxiedTrackId
++
++/**
++ * Plays on Google Cast speakers by mirroring [player] to them.
++ *
++ * The phone's player stays in charge and keeps running, silently: queue, notification, media session,
++ * endless playback and history work as always. This only copies what it does (track, play, pause,
++ * seek) to the speaker, and moves the silent player to where the speaker really is, so that the
++ * phone reaches the end of a track just after the speaker does.
++ *
++ * Main thread only.
++ */
++internal class CastBridge(
++    private val context: Context,
++    private val scope: CoroutineScope,
++    private val player: () -> ExoPlayer,
++    /** The app's own "play", which also takes audio focus. */
++    private val resume: () -> Unit,
++    /** Casting began or ended: apply the volume, list the outputs again. */
++    private val onChanged: () -> Unit) {
++    private val logger = Logger.withTag("CastBridge")
++    private val selector = MediaRouteSelector.Builder()
++        .addControlCategory(CastMediaControlIntent.categoryForCast(
++            CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID))
++        .build()
++
++    private var router: MediaRouter? = null
++    private var castContext: CastContext? = null
++    private var session: CastSession? = null
++    private var remote: RemoteMediaClient? = null
++    private var relay: CastRelay? = null
++    private var wifiLock: WifiManager.WifiLock? = null
++    private var tickJob: Job? = null
++    private var loadJob: Job? = null
++
++    /** The output picked last, until its session starts or fails. */
++    private var pendingId: String? = null
++    private var connectedId: String? = null
++
++    /** The player url the speaker was given, and the address it got for it. */
++    private var loadedUrl: String? = null
++    private var loadedContentId: String? = null
++    private var loading = false
++    private var failures = 0
++
++    /** When the last command went out: the speaker's status lags behind it for a moment. */
++    private var lastCommandAt = 0L
++    private var lastSyncAt = 0L
++
++    /** Position of our own seek on [player], not to be sent back to the speaker. */
++    private var ownSeekMs = NO_SEEK
++
++    /** The user went back to the phone: go on playing there. */
++    private var returningToPhone = false
++
++    /** Moving from one speaker to another: the phone stays silent in between. */
++    private var switching = false
++
++    private val isCasting: Boolean get() = session != null
++
++    /** Whether the phone itself must not be heard. */
++    val silencesPhone: Boolean get() = isCasting || switching
++
++    /** The Cast output in use or being connected to. */
++    val selectedId: String? get() = pendingId ?: connectedId
++
++    fun start() {
++        try {
++            router = MediaRouter.getInstance(context).also {
++                it.addCallback(selector, routerCallback, MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY)
++            }
++            CastContext.getSharedInstance(context, Executors.newSingleThreadExecutor())
++                .addOnSuccessListener { result ->
++                    scope.launch {
++                        castContext = result
++                        result.sessionManager.addSessionManagerListener(sessionListener, CastSession::class.java)
++                        logger.i { "Google Cast is ready" }
++                        onChanged()
++                    }
++                }
++                .addOnFailureListener { error -> logger.w(error) { "Google Cast is not available" } }
++        } catch (e: Exception) {
++            // No Google Play services: just don't offer any speakers.
++            logger.w(e) { "Google Cast is not available" }
++        }
++        instance = this
++    }
++
++    fun close() {
++        if (instance === this) instance = null
++        disconnected()
++        router?.removeCallback(routerCallback)
++        castContext?.sessionManager?.removeSessionManagerListener(sessionListener, CastSession::class.java)
++    }
++
++    fun outputs(): List<AudioOutput> {
++        if (castContext == null) return emptyList()
++        return routes().map { AudioOutput(idOf(it), it.name, AudioOutputKind.CAST) }
++    }
++
++    /** Where audio goes while casting. */
++    fun current(): AudioOutput? {
++        if (!isCasting) return null
++        return AudioOutput(connectedId ?: ID_PREFIX, session?.castDevice?.friendlyName.orEmpty(), AudioOutputKind.CAST)
++    }
++
++    fun connect(id: String) {
++        if (id == connectedId) return
++        val route = routes().firstOrNull { idOf(it) == id } ?: return
++        logger.i { "Connecting to a speaker" }
++        pendingId = id
++        onChanged()
++        route.select()
++        scope.launch {
++            delay(CONNECT_TIMEOUT_MS)
++            if (pendingId == id) connectFailed()
++        }
++    }
++
++    /** Back to the phone, which goes on playing. */
++    fun disconnect() {
++        pendingId = null
++        switching = false
++        returningToPhone = true
++        castContext?.sessionManager?.endCurrentSession(true)
++        disconnected()
++    }
++
++    fun setVolume(volume: Float) {
++        try {
++            session?.volume = volume.coerceIn(0f, 1f).toDouble()
++        } catch (e: IOException) {
++            logger.w(e) { "Could not set the speaker's volume" }
++        } catch (e: IllegalStateException) {
++            logger.w(e) { "Could not set the speaker's volume" }
++        }
++    }
++
++    /** Volume keys change the speaker while casting. True if [event] was used. */
++    fun handleKey(event: KeyEvent): Boolean {
++        val session = session ?: return false
++        val step = when (event.keyCode) {
++            KeyEvent.KEYCODE_VOLUME_UP -> VOLUME_STEP
++            KeyEvent.KEYCODE_VOLUME_DOWN -> -VOLUME_STEP
++            else -> return false
++        }
++        if (event.action == KeyEvent.ACTION_DOWN) setVolume(session.volume.toFloat() + step)
++        return true
++    }
++
++    private fun routes(): List<MediaRouter.RouteInfo> =
++        router?.routes.orEmpty().filter { !it.isDefault && it.isEnabled && it.matchesSelector(selector) }
++
++    private fun idOf(route: MediaRouter.RouteInfo) = ID_PREFIX + route.id
++
++    private val routerCallback = object : MediaRouter.Callback() {
++        override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = onChanged()
++        override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = onChanged()
++        override fun onRouteChanged(router: MediaRouter, route: MediaRouter.RouteInfo) = onChanged()
++    }
++
++    private val sessionListener = object : SessionManagerListener<CastSession> {
++        override fun onSessionStarting(session: CastSession) {}
++        override fun onSessionStarted(session: CastSession, sessionId: String) = connected(session)
++        override fun onSessionStartFailed(session: CastSession, error: Int) {
++            logger.w { "Could not connect to the speaker: error $error" }
++            connectFailed()
++        }
++        override fun onSessionEnding(session: CastSession) {}
++        override fun onSessionEnded(session: CastSession, error: Int) {
++            logger.i { "Cast session ended: $error" }
++            disconnected()
++        }
++        override fun onSessionResuming(session: CastSession, sessionId: String) {}
++        override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) = connected(session)
++        override fun onSessionResumeFailed(session: CastSession, error: Int) = disconnected()
++        override fun onSessionSuspended(session: CastSession, reason: Int) {
++            logger.i { "Cast session suspended: $reason" }
++        }
++    }
++
++    private fun connectFailed() {
++        val wasSwitching = switching
++        pendingId = null
++        switching = false
++        if (wasSwitching) player().pause()
++        toast("Couldn't connect to the speaker")
++        onChanged()
++    }
++
++    private fun connected(newSession: CastSession) {
++        val client = newSession.remoteMediaClient ?: return
++        remote?.unregisterCallback(remoteCallback)
++        val address = wifiAddress()
++        if (address == null) {
++            logger.w { "No Wi-Fi address for the speaker to load from" }
++            toast("Connect to Wi-Fi to play on a speaker")
++            pendingId = null
++            switching = false
++            returningToPhone = true
++            castContext?.sessionManager?.endCurrentSession(true)
++            onChanged()
++            return
++        }
++        logger.i { "Casting" }
++        val resumed = session != null
++        session = newSession
++        remote = client
++        connectedId = pendingId ?: connectedId
++        pendingId = null
++        switching = false
++        returningToPhone = false
++        failures = 0
++        relay?.close()
++        relay = try {
++            CastRelay(address) { message -> logger.d { message } }
++        } catch (e: IOException) {
++            logger.e(e) { "Could not open the relay for the speaker" }
++            null
++        }
++        client.registerCallback(remoteCallback)
++        if (!resumed) {
++            player().addListener(playerListener)
++            holdWifi()
++        }
++        onChanged()
++        loadCurrent()
++        tickJob?.cancel()
++        tickJob = scope.launch {
++            while (isActive) {
++                delay(TICK_MS)
++                tick()
++            }
++        }
++    }
++
++    private fun disconnected() {
++        if (session == null) return
++        val exo = player()
++        exo.removeListener(playerListener)
++        // The speaker was stopped by voice, by another app or by the network: don't start blaring here.
++        switching = pendingId != null
++        if (!returningToPhone && !switching) exo.pause()
++        returningToPhone = false
++        tickJob?.cancel()
++        loadJob?.cancel()
++        remote?.unregisterCallback(remoteCallback)
++        relay?.close()
++        wifiLock?.let { if (it.isHeld) it.release() }
++        wifiLock = null
++        relay = null
++        remote = null
++        session = null
++        connectedId = null
++        loadedUrl = null
++        loadedContentId = null
++        loading = false
++        onChanged()
++    }
++
++    // Phone -> speaker
++
++    private val playerListener = object : Player.Listener {
++        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
++            // Adding or moving other tracks also reports a transition; the current one plays on.
++            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && mediaItem?.mediaId == loadedUrl) return
++            failures = 0
++            loadCurrent()
++        }
++
++        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
++            if (loading) return // The load finishes with the state it finds then.
++            val remote = remote ?: return
++            if (loadedUrl != player().currentMediaItem?.mediaId) {
++                if (playWhenReady) loadCurrent()
++                return
++            }
++            command()
++            if (playWhenReady) remote.play() else remote.pause()
++        }
++
++        override fun onPositionDiscontinuity(
++            oldPosition: Player.PositionInfo,
++            newPosition: Player.PositionInfo,
++            reason: Int) {
++            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
++            if (ownSeekMs != NO_SEEK && abs(newPosition.positionMs - ownSeekMs) < OWN_SEEK_TOLERANCE_MS) {
++                ownSeekMs = NO_SEEK
++                return
++            }
++            // To another track: onMediaItemTransition loads that one.
++            if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex) return
++            if (loading || loadedUrl != player().currentMediaItem?.mediaId) return
++            command()
++            remote?.seek(MediaSeekOptions.Builder().setPosition(newPosition.positionMs).build())
++        }
++    }
++
++    private fun command() {
++        lastCommandAt = now()
++    }
++
++    private fun loadCurrent() {
++        loadJob?.cancel()
++        val item = player().currentMediaItem
++        if (item == null) {
++            loading = false
++            loadedUrl = null
++            loadedContentId = null
++            command()
++            remote?.stop()
++            return
++        }
++        val url = item.mediaId
++        loading = true
++        loadedUrl = url
++        loadedContentId = null
++        loadJob = scope.launch {
++            // Silence the previous track right away: finding the next one can take a second or two.
++            command()
++            remote?.pause()
++            try {
++                val relay = relay ?: throw IOException("No relay")
++                val (contentId, contentType) = withContext(Dispatchers.IO) { publish(relay, url) }
++                val exo = player()
++                val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MUSIC_TRACK).apply {
++                    putString(MediaMetadata.KEY_TITLE, item.mediaMetadata.title?.toString().orEmpty())
++                    putString(MediaMetadata.KEY_ARTIST, item.mediaMetadata.artist?.toString().orEmpty())
++                    putString(MediaMetadata.KEY_ALBUM_TITLE, item.mediaMetadata.albumTitle?.toString().orEmpty())
++                    item.mediaMetadata.artworkUri?.takeIf { it.scheme == "http" || it.scheme == "https" }
++                        ?.let { addImage(WebImage(it)) }
++                }
++                val info = MediaInfo.Builder(contentId)
++                    .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
++                    .setContentType(contentType)
++                    .setMetadata(metadata)
++                    .build()
++                // The phone ran on while the stream was being found: a new track starts at its beginning.
++                val position = exo.currentPosition.takeIf { it > NEW_TRACK_MS } ?: 0L
++                val autoplay = exo.playWhenReady
++                logger.i { "Loading a track on the speaker: type=$contentType position=$position autoplay=$autoplay" }
++                loadedContentId = contentId
++                command()
++                val client = remote ?: return@launch
++                client.load(
++                    MediaLoadRequestData.Builder()
++                        .setMediaInfo(info)
++                        .setAutoplay(autoplay)
++                        .setCurrentTime(position)
++                        .build()
++                ).setResultCallback { result ->
++                    if (loadedContentId != contentId || remote !== client) return@setResultCallback
++                    if (result.status.isSuccess) {
++                        loading = false
++                        command()
++                        // Paused or resumed meanwhile.
++                        val wanted = player().playWhenReady
++                        if (wanted != autoplay) if (wanted) client.play() else client.pause()
++                    } else {
++                        loadFailed("speaker status ${result.status.statusCode}")
++                    }
++                }
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                loadFailed(e.toString())
++            }
++        }
++    }
++
++    private fun loadFailed(reason: String) {
++        logger.w { "The speaker could not load the track: $reason" }
++        loading = false
++        // tick() tries again while the phone's player goes on.
++        loadedUrl = null
++        loadedContentId = null
++        command()
++        failures++
++        if (failures >= MAX_FAILURES) {
++            failures = 0
++            player().pause()
++            toast("The speaker couldn't play this track")
++        }
++    }
++
++    /** The speaker's address for [url] and its content type. */
++    private fun publish(relay: CastRelay, url: String): Pair<String, String> {
++        if (proxiedTrackId(url) != null) {
++            val type = CastRelay.contentTypeOf(url) ?: throw IOException("No stream for this track")
++            return relay.publish(url) to type
++        }
++        val uri = Uri.parse(url)
++        val file = when (uri.scheme) {
++            "http", "https" -> return url to (typeByName(url) ?: DEFAULT_TYPE)
++            "content" -> {
++                val resolver = context.contentResolver
++                val length = resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
++                CastFile(resolver.getType(uri) ?: DEFAULT_TYPE, length) {
++                    resolver.openInputStream(uri) ?: throw IOException("Can't open the file")
++                }
++            }
++            else -> {
++                val source = File(if (uri.scheme == "file") uri.path.orEmpty() else url)
++                if (!source.isFile) throw IOException("The file doesn't exist")
++                CastFile(typeByName(source.name) ?: DEFAULT_TYPE, source.length()) { source.inputStream() }
++            }
++        }
++        return relay.publishFile(url, file) to (file.contentType ?: DEFAULT_TYPE)
++    }
++
++    private fun typeByName(name: String): String? =
++        MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringBefore('?').substringAfterLast('.', "").lowercase())
++
++    // Speaker -> phone
++
++    private val remoteCallback = object : RemoteMediaClient.Callback() {
++        override fun onStatusUpdated() {
++            // Paused or resumed on the speaker itself (tap, voice, Google Home).
++            val remote = remote ?: return
++            if (loading || !remoteHasCurrent() || now() - lastCommandAt < STATUS_LAG_MS) return
++            val exo = player()
++            if (remote.isPaused && exo.playWhenReady) {
++                logger.i { "Paused on the speaker" }
++                exo.pause()
++            } else if (remote.isPlaying && !exo.playWhenReady) {
++                logger.i { "Resumed on the speaker" }
++                resume()
++            }
++        }
++    }
++
++    private fun remoteHasCurrent(): Boolean {
++        val expected = loadedContentId ?: return false
++        return remote?.mediaInfo?.contentId == expected && loadedUrl == player().currentMediaItem?.mediaId
++    }
++
++    /** Every second: retries a failed load and keeps the silent player in step with the speaker. */
++    private fun tick() {
++        val remote = remote ?: return
++        val exo = player()
++        val url = exo.currentMediaItem?.mediaId ?: return
++        if (loading) return
++        if (loadedUrl != url) {
++            if (exo.isPlaying && now() - lastCommandAt > RETRY_MS) loadCurrent()
++            return
++        }
++        if (remote.playerState == MediaStatus.PLAYER_STATE_IDLE && remote.idleReason == MediaStatus.IDLE_REASON_ERROR &&
++            exo.playWhenReady && now() - lastCommandAt > STATUS_LAG_MS) {
++            loadFailed("playback error on the speaker")
++            return
++        }
++        if (remote.isPlaying && remoteHasCurrent()) failures = 0
++        if (!remote.isPlaying || !remoteHasCurrent() || exo.playbackState != Player.STATE_READY) return
++        if (now() - lastCommandAt < STATUS_LAG_MS || now() - lastSyncAt < SYNC_INTERVAL_MS) return
++        // Slightly behind the speaker, so the phone never cuts off the end of a track.
++        val target = remote.approximateStreamPosition - PHONE_LAG_MS
++        val ahead = exo.currentPosition - target
++        if (target > 0 && (ahead > MAX_AHEAD_MS || ahead < -MAX_BEHIND_MS)) {
++            logger.d { "Phone is $ahead ms off the speaker, following it" }
++            lastSyncAt = now()
++            ownSeekMs = target
++            exo.seekTo(target)
++        }
++    }
++
++    // Phone
++
++    /** This phone's IPv4 address on Wi-Fi, also while a VPN is on. */
++    private fun wifiAddress(): InetAddress? {
++        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++        @Suppress("DEPRECATION")
++        return manager.allNetworks
++            .filter { network ->
++                val capabilities = manager.getNetworkCapabilities(network)
++                capabilities != null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
++                    (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
++                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
++            }
++            .flatMap { manager.getLinkProperties(it)?.linkAddresses.orEmpty() }
++            .map { it.address }
++            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
++    }
++
++    /** Wi-Fi must not doze while the speaker loads from this phone. */
++    private fun holdWifi() {
++        val manager = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
++        @Suppress("DEPRECATION")
++        wifiLock = runCatching {
++            manager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "spotube:cast").apply {
++                setReferenceCounted(false)
++                acquire()
++            }
++        }.onFailure { logger.w(it) { "No Wi-Fi lock" } }.getOrNull()
++    }
++
++    private fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
++
++    private fun now(): Long = android.os.SystemClock.elapsedRealtime()
++
++    companion object {
++        /** Ids of Cast outputs start with this. `AudioOutputService` never saves them. */
++        const val ID_PREFIX = AudioOutput.CAST_ID_PREFIX
++
++        /** For the activity, which gets the volume keys. */
++        var instance: CastBridge? = null
++            private set
++
++        private const val DEFAULT_TYPE = "audio/mpeg"
++        private const val VOLUME_STEP = 0.05f
++        private const val NO_SEEK = -1L
++        private const val OWN_SEEK_TOLERANCE_MS = 50L
++        private const val TICK_MS = 1_000L
++        private const val NEW_TRACK_MS = 5_000L
++        private const val STATUS_LAG_MS = 2_000L
++        private const val RETRY_MS = 3_000L
++        private const val SYNC_INTERVAL_MS = 5_000L
++        private const val PHONE_LAG_MS = 400L
++        private const val MAX_AHEAD_MS = 300L
++        private const val MAX_BEHIND_MS = 1_200L
++        private const val MAX_FAILURES = 2
++        private const val CONNECT_TIMEOUT_MS = 30_000L
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastOptionsProvider.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastOptionsProvider.kt
+new file mode 100644
+index 0000000..c35b8e6
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastOptionsProvider.kt
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 Kingkor Roy Tirtho and Spotube Contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.spotube.spotube.core.audioplayer.cast
++
++import android.content.Context
++import com.google.android.gms.cast.CastMediaControlIntent
++import com.google.android.gms.cast.framework.CastOptions
++import com.google.android.gms.cast.framework.OptionsProvider
++import com.google.android.gms.cast.framework.SessionProvider
++import com.google.android.gms.cast.framework.media.CastMediaOptions
++
++/** Cast set-up, named in the manifest. Uses Google's stock receiver, so nothing has to be registered. */
++class CastOptionsProvider : OptionsProvider {
++    override fun getCastOptions(context: Context): CastOptions =
++        CastOptions.Builder()
++            .setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
++            // Opening the app must never take over a speaker by itself.
++            .setResumeSavedSession(false)
++            .setEnableReconnectionService(false)
++            .setStopReceiverApplicationWhenEndingSession(true)
++            // PlaybackService already has the media session and notification.
++            .setCastMediaOptions(
++                CastMediaOptions.Builder()
++                    .setMediaSessionEnabled(false)
++                    .setNotificationOptions(null)
++                    .build())
++            .build()
++
++    override fun getAdditionalSessionProviders(context: Context): List<SessionProvider>? = null
++}
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt
+new file mode 100644
+index 0000000..844a6ef
+--- /dev/null
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/cast/CastRelay.kt
+@@ -0,0 +1,307 @@
++/*
++ * Copyright (C) 2026 Kingkor Roy Tirtho and Spotube Contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++package org.spotube.spotube.core.audioplayer.cast
++
++import java.io.BufferedInputStream
++import java.io.BufferedOutputStream
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.io.OutputStream
++import java.net.HttpURLConnection
++import java.net.InetAddress
++import java.net.Proxy
++import java.net.ServerSocket
++import java.net.Socket
++import java.net.URL
++import java.security.MessageDigest
++import java.security.SecureRandom
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++
++/** A file on this phone that a speaker may play. */
++internal class CastFile(val contentType: String?, val length: Long, val open: () -> InputStream)
++
++/**
++ * Lets a Cast speaker play what the playback proxy serves, without opening that proxy to the network.
++ *
++ * Runs only while casting, on this phone's Wi-Fi address and a random port, and answers only urls
++ * that start with a random [token]: read-only copies of the proxy's track urls, and the local files
++ * given to [publishFile]. Manifests are rewritten so that their segments come through here too.
++ */
++internal class CastRelay(address: InetAddress, private val log: (String) -> Unit) {
++    private val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
++        .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
++    private val server = ServerSocket(0, 50, address)
++    private val origin = "http://${address.hostAddress}:${server.localPort}"
++    private val clients: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
++    private val files = ConcurrentHashMap<String, CastFile>()
++    private val workers: ExecutorService = Executors.newCachedThreadPool { task ->
++        Thread(task, "cast-relay").apply { isDaemon = true }
++    }
++
++    @Volatile
++    private var closed = false
++
++    /** Scheme, host and port of the playback proxy, from the last [publish]ed url. */
++    @Volatile
++    private var upstream = ""
++
++    init {
++        workers.execute {
++            while (!closed) {
++                val client = try {
++                    server.accept()
++                } catch (e: IOException) {
++                    if (!closed) log("Cast relay stopped accepting: ${e.message}")
++                    break
++                }
++                clients += client
++                try {
++                    workers.execute { serve(client) }
++                } catch (_: Exception) {
++                    release(client)
++                }
++            }
++        }
++    }
++
++    /** The address a speaker loads the playback proxy's [url] from. */
++    fun publish(url: String): String {
++        val pathStart = url.indexOf('/', url.indexOf("://") + 3)
++        upstream = url.substring(0, pathStart)
++        return "$origin/$token${url.substring(pathStart)}"
++    }
++
++    /** The address a speaker loads a local file from. [key] names it within this relay. */
++    fun publishFile(key: String, file: CastFile): String {
++        val name = MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray()).take(12)
++            .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
++        files[name] = file
++        return "$origin/$token/$FILE_PATH/$name"
++    }
++
++    fun close() {
++        closed = true
++        runCatching { server.close() }
++        clients.toList().forEach(::release)
++        workers.shutdownNow()
++        files.clear()
++    }
++
++    private fun release(client: Socket) {
++        clients -= client
++        runCatching { client.close() }
++    }
++
++    private fun serve(client: Socket) {
++        try {
++            client.soTimeout = REQUEST_TIMEOUT_MS
++            val input = BufferedInputStream(client.getInputStream())
++            val output = BufferedOutputStream(client.getOutputStream(), BUFFER_SIZE)
++            val request = readLine(input)?.split(' ') ?: return
++            val headers = HashMap<String, String>()
++            while (true) {
++                val line = readLine(input) ?: return
++                if (line.isEmpty()) break
++                if (headers.size >= MAX_HEADERS) return
++                headers[line.substringBefore(':').trim().lowercase()] = line.substringAfter(':', "").trim()
++            }
++            answer(request.getOrElse(0) { "" }, request.getOrElse(1) { "" }, headers["range"], output)
++            output.flush()
++        } catch (e: IOException) {
++            // Speakers drop connections all the time: on seeks, skips and once they have enough.
++            if (!closed) log("Cast relay connection ended: ${e.message}")
++        } catch (e: RuntimeException) {
++            log("Cast relay request failed: $e")
++        } finally {
++            release(client)
++        }
++    }
++
++    private fun answer(method: String, target: String, range: String?, output: OutputStream) {
++        val prefix = "/$token/"
++        when {
++            !target.startsWith(prefix) -> respondEmpty(output, 404, "Not Found")
++            method == "OPTIONS" -> respondEmpty(output, 204, "No Content")
++            method != "GET" && method != "HEAD" -> respondEmpty(output, 405, "Method Not Allowed")
++            target.startsWith("$prefix$FILE_PATH/") -> {
++                val file = files[target.substringAfterLast('/')]
++                if (file == null) respondEmpty(output, 404, "Not Found")
++                else respondFile(file, method == "HEAD", range, output)
++            }
++            // The proxy also has a remote control endpoint: only ever pass on its media paths.
++            MEDIA_PATHS.any { target.startsWith("$prefix$it/") } ->
++                respondUpstream(target.removePrefix("/$token"), method, range, output)
++            else -> respondEmpty(output, 404, "Not Found")
++        }
++    }
++
++    private fun respondUpstream(path: String, method: String, range: String?, output: OutputStream) {
++        val base = upstream
++        val connection = open("$base$path", method, range)
++        try {
++            val status = connection.responseCode
++            log("Cast relay $method $path range=$range -> $status ${connection.contentType}")
++            val body = if (status >= 400) connection.errorStream else connection.inputStream
++            val headers = linkedMapOf<String, String>()
++            connection.contentType?.let { headers["Content-Type"] = it }
++            if (method == "GET" && status in 200..299 && isManifest(connection.contentType)) {
++                val text = body.use { it.readBytes() }.decodeToString().replace(base, "$origin/$token")
++                val bytes = text.encodeToByteArray()
++                headers["Content-Length"] = bytes.size.toString()
++                writeHead(output, 200, "OK", headers)
++                output.write(bytes)
++                return
++            }
++            for (name in FORWARDED_HEADERS) connection.getHeaderField(name)?.let { headers[name] = it }
++            writeHead(output, status, connection.responseMessage ?: "", headers)
++            if (method == "GET") body?.use { copy(it, output, Long.MAX_VALUE) }
++        } finally {
++            connection.disconnect()
++        }
++    }
++
++    private fun respondFile(file: CastFile, headOnly: Boolean, range: String?, output: OutputStream) {
++        val headers = linkedMapOf("Accept-Ranges" to "bytes")
++        file.contentType?.let { headers["Content-Type"] = it }
++        val span = parseRange(range, file.length)
++        if (span != null && span.first > span.last) {
++            headers["Content-Range"] = "bytes */${file.length}"
++            headers["Content-Length"] = "0"
++            writeHead(output, 416, "Range Not Satisfiable", headers)
++            return
++        }
++        val start = span?.first ?: 0L
++        val length = if (span != null) span.last - span.first + 1 else file.length
++        if (length >= 0) headers["Content-Length"] = length.toString()
++        if (span != null) {
++            headers["Content-Range"] = "bytes ${span.first}-${span.last}/${file.length}"
++            writeHead(output, 206, "Partial Content", headers)
++        } else {
++            writeHead(output, 200, "OK", headers)
++        }
++        if (headOnly) return
++        file.open().use { input ->
++            skipFully(input, start)
++            copy(input, output, if (length >= 0) length else Long.MAX_VALUE)
++        }
++    }
++
++    private fun respondEmpty(output: OutputStream, status: Int, reason: String) =
++        writeHead(output, status, reason, if (status == 204) emptyMap() else mapOf("Content-Length" to "0"))
++
++    private fun writeHead(output: OutputStream, status: Int, reason: String, headers: Map<String, String>) {
++        val head = buildString {
++            append("HTTP/1.1 $status $reason\r\n")
++            headers.forEach { (name, value) -> append("$name: $value\r\n") }
++            // The receiver is a web page: it may only read manifests that allow it.
++            append("Access-Control-Allow-Origin: *\r\n")
++            append("Access-Control-Allow-Headers: Range, Content-Type, Accept-Encoding\r\n")
++            append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
++            append("Connection: close\r\n\r\n")
++        }
++        output.write(head.encodeToByteArray())
++    }
++
++    private fun copy(input: InputStream, output: OutputStream, limit: Long) {
++        val buffer = ByteArray(BUFFER_SIZE)
++        var left = limit
++        while (left > 0 && !closed) {
++            val read = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
++            if (read < 0) break
++            output.write(buffer, 0, read)
++            output.flush()
++            left -= read
++        }
++    }
++
++    private fun skipFully(input: InputStream, count: Long) {
++        var left = count
++        while (left > 0) {
++            val skipped = input.skip(left)
++            if (skipped > 0) left -= skipped
++            else if (input.read() < 0) return
++            else left--
++        }
++    }
++
++    private fun readLine(input: InputStream): String? {
++        val line = ByteArrayOutputStream()
++        while (true) {
++            val byte = input.read()
++            if (byte < 0) return null
++            if (byte == '\n'.code) return line.toString("UTF-8").removeSuffix("\r")
++            if (line.size() >= MAX_LINE) return null
++            line.write(byte)
++        }
++    }
++
++    companion object {
++        private const val FILE_PATH = "file"
++        private val MEDIA_PATHS = listOf("stream", "manifest", "dash", "segment")
++        private val FORWARDED_HEADERS = listOf("Content-Length", "Content-Range", "Accept-Ranges")
++        private const val BUFFER_SIZE = 64 * 1024
++        private const val MAX_LINE = 16 * 1024
++        private const val MAX_HEADERS = 100
++        private const val REQUEST_TIMEOUT_MS = 30_000
++        private const val CONNECT_TIMEOUT_MS = 5_000
++
++        /** Finding a track's stream can take the proxy a while. */
++        private const val READ_TIMEOUT_MS = 60_000
++
++        /** The content type [url] of the playback proxy will be served as, or null if it can't be played. */
++        fun contentTypeOf(url: String): String? {
++            val connection = open(url, "HEAD", null)
++            return try {
++                if (connection.responseCode in 200..299) connection.contentType?.substringBefore(';')?.trim() else null
++            } finally {
++                connection.disconnect()
++            }
++        }
++
++        private fun open(url: String, method: String, range: String?): HttpURLConnection =
++            (URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
++                requestMethod = method
++                connectTimeout = CONNECT_TIMEOUT_MS
++                readTimeout = READ_TIMEOUT_MS
++                // Android would otherwise ask for gzip and hide the real length.
++                setRequestProperty("Accept-Encoding", "identity")
++                if (range != null) setRequestProperty("Range", range)
++            }
++
++        fun isManifest(contentType: String?): Boolean =
++            contentType != null && (contentType.contains("mpegurl", ignoreCase = true) ||
++                contentType.contains("dash+xml", ignoreCase = true))
++
++        /** The bytes a single-range header asks for; null for all of them. Empty (first > last) if out of bounds. */
++        fun parseRange(header: String?, length: Long): LongRange? {
++            if (length < 0) return null
++            val spec = header?.trim()?.takeIf { it.startsWith("bytes=") && ',' !in it }?.removePrefix("bytes=") ?: return null
++            val from = spec.substringBefore('-').trim()
++            val to = spec.substringAfter('-', "").trim()
++            if (from.isEmpty()) {
++                val suffix = to.toLongOrNull() ?: return null
++                return (length - suffix).coerceAtLeast(0) until length
++            }
++            val first = from.toLongOrNull() ?: return null
++            val last = if (to.isEmpty()) length - 1 else to.toLongOrNull() ?: return null
++            return first..minOf(last, length - 1)
++        }
++    }
++}
+diff --git a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/output/AndroidAudioOutputs.kt b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/output/AndroidAudioOutputs.kt
+index 3ca4675..bfca09a 100644
+--- a/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/output/AndroidAudioOutputs.kt
++++ b/composeApp/src/androidMain/kotlin/org/spotube/spotube/core/audioplayer/output/AndroidAudioOutputs.kt
+@@ -35,6 +35,7 @@ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import kotlin.time.Duration.Companion.seconds
++import org.spotube.spotube.core.audioplayer.cast.CastBridge
+ 
+ /**
+  * Android output routing: the connected media outputs from [AudioManager], and the user's pick
+@@ -44,11 +45,15 @@ import kotlin.time.Duration.Companion.seconds
+ internal class AndroidAudioOutputs(
+     private val audioManager: AudioManager,
+     private val scope: CoroutineScope,
++    private val cast: CastBridge,
+     private val applyPreferred: (AudioDeviceInfo?) -> Unit) : AudioOutputControl {
+     private val _outputs = MutableStateFlow<List<AudioOutput>>(emptyList())
+     private val _current = MutableStateFlow<AudioOutput?>(null)
+     private val _selectedId = MutableStateFlow<String?>(null)
+ 
++    /** The pick among this phone's own outputs, kept while casting. */
++    private var localSelectedId: String? = null
++
+     override val outputs: StateFlow<List<AudioOutput>> = _outputs.asStateFlow()
+     override val current: StateFlow<AudioOutput?> = _current.asStateFlow()
+     override val selectedId: StateFlow<String?> = _selectedId.asStateFlow()
+@@ -84,7 +89,12 @@ internal class AndroidAudioOutputs(
+     }
+ 
+     override suspend fun select(id: String?) = withContext(Dispatchers.Main) {
+-        _selectedId.value = id?.takeIf { it != AudioOutput.SYSTEM_DEFAULT_ID }
++        if (id?.startsWith(CastBridge.ID_PREFIX) == true) {
++            cast.connect(id)
++        } else {
++            localSelectedId = id?.takeIf { it != AudioOutput.SYSTEM_DEFAULT_ID }
++            if (cast.silencesPhone || cast.selectedId != null) cast.disconnect()
++        }
+         refresh()
+     }
+ 
+@@ -100,13 +110,14 @@ internal class AndroidAudioOutputs(
+         if (closed) return
+         val devices = mediaOutputs()
+         val list = devices.map { it.second }
+-        _outputs.value = listOf(AudioOutput(AudioOutput.SYSTEM_DEFAULT_ID, "", AudioOutputKind.OTHER)) + list
+-        val wanted = _selectedId.value?.let { id -> devices.firstOrNull { it.second.id == id }?.first }
++        _outputs.value = listOf(AudioOutput(AudioOutput.SYSTEM_DEFAULT_ID, "", AudioOutputKind.OTHER)) + list + cast.outputs()
++        _selectedId.value = cast.selectedId ?: localSelectedId
++        val wanted = localSelectedId?.let { id -> devices.firstOrNull { it.second.id == id }?.first }
+         if (wanted?.id != preferredDevice?.id) {
+             preferredDevice = wanted
+             applyPreferred(wanted)
+         }
+-        _current.value = wanted?.let { device -> devices.first { it.first == device }.second } ?: routedOutput(devices)
++        _current.value = cast.current() ?: wanted?.let { device -> devices.first { it.first == device }.second } ?: routedOutput(devices)
+     }
+ 
+     /** Where the system sends media now. */
+diff --git a/composeApp/src/commonMain/composeResources/values/strings.xml b/composeApp/src/commonMain/composeResources/values/strings.xml
+index 83f2961..041ee3e 100644
+--- a/composeApp/src/commonMain/composeResources/values/strings.xml
++++ b/composeApp/src/commonMain/composeResources/values/strings.xml
+@@ -1249,6 +1249,7 @@
+     <string name="audio_output_kind_usb">USB audio</string>
+     <string name="audio_output_kind_hdmi">HDMI</string>
+     <string name="audio_output_kind_airplay">AirPlay</string>
++    <string name="audio_output_kind_cast">Google Cast</string>
+     <string name="audio_output_kind_other">Audio device</string>
+     <string name="player_collapse_content_description">Collapse player</string>
+     <string name="player_expand_lyrics_content_description">Expand lyrics</string>
+diff --git a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/crossfade/CrossfadeService.kt b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/crossfade/CrossfadeService.kt
+index e7575fb..7967a3f 100644
+--- a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/crossfade/CrossfadeService.kt
++++ b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/crossfade/CrossfadeService.kt
+@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.collectLatest
+ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.flow.distinctUntilChanged
+ import kotlinx.coroutines.flow.flowOf
++import kotlinx.coroutines.flow.map
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+@@ -40,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
+ import org.spotube.spotube.core.audioplayer.AudioPlayerInterface
+ import org.spotube.spotube.core.audioplayer.MediaItem
+ import org.spotube.spotube.core.audioplayer.PlayerState
++import org.spotube.spotube.core.audioplayer.output.AudioOutputKind
+ import org.spotube.spotube.modules.settings.UserSettingsSource
+ import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.milliseconds
+@@ -94,11 +96,14 @@ class CrossfadeService(
+                 combine(
+                     settings.userSettings,
+                     jamActive ?: flowOf(false),
+-                    audioPlayer.playerStateFlow) { s, jam, state ->
++                    audioPlayer.playerStateFlow,
++                    // A speaker plays one track at a time and to its end.
++                    audioPlayer.outputControl?.current?.map { it?.kind == AudioOutputKind.CAST } ?: flowOf(false)
++                ) { s, jam, state, casting ->
+                     // Buffering/ready blips (libVLC reports them all the time while playing) must not
+                     // restart the watch: that would drop a prepared tail. Only a real stop does.
+                     when {
+-                        jam || state !in RUNNING_STATES -> Mode.OFF
++                        jam || casting || state !in RUNNING_STATES -> Mode.OFF
+                         else -> Mode(crossfadeDuration(s.crossfadeSeconds), s.smartTransitions && hints != null)
+                     }
+                 }.distinctUntilChanged().collectLatest { mode ->
+diff --git a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutput.kt b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutput.kt
+index 531a067..2e9292b 100644
+--- a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutput.kt
++++ b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutput.kt
+@@ -20,7 +20,7 @@ package org.spotube.spotube.core.audioplayer.output
+ import kotlinx.coroutines.flow.StateFlow
+ 
+ /** What kind of device an [AudioOutput] is, for its icon. */
+-enum class AudioOutputKind { SPEAKER, WIRED, BLUETOOTH, USB, HDMI, AIRPLAY, OTHER }
++enum class AudioOutputKind { SPEAKER, WIRED, BLUETOOTH, USB, HDMI, AIRPLAY, CAST, OTHER }
+ 
+ /**
+  * A place the player can send audio to.
+@@ -35,6 +35,9 @@ data class AudioOutput(
+     val kind: AudioOutputKind) {
+     companion object {
+         const val SYSTEM_DEFAULT_ID = "system-default"
++
++        /** Ids of Google Cast speakers (Android) start with this. */
++        const val CAST_ID_PREFIX = "cast:"
+     }
+ }
+ 
+diff --git a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutputService.kt b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutputService.kt
+index b67291d..0fef7b0 100644
+--- a/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutputService.kt
++++ b/composeApp/src/commonMain/kotlin/org/spotube/spotube/core/audioplayer/output/AudioOutputService.kt
+@@ -59,7 +59,9 @@ class AudioOutputService(
+                 combine(settings.userSettings.map { it.audioOutputId }.distinctUntilChanged(), control.outputs) { saved, outputs ->
+                     saved?.takeIf { id -> outputs.any { it.id == id } }
+                 }.distinctUntilChanged().collect { available ->
+-                    if (available != null && control.selectedId.value != available) control.select(available)
++                    // The saved output coming back must not end casting.
++                    val casting = control.selectedId.value?.startsWith(AudioOutput.CAST_ID_PREFIX) == true
++                    if (available != null && !casting && control.selectedId.value != available) control.select(available)
+                 }
+             }
+         }
+@@ -70,6 +72,8 @@ class AudioOutputService(
+         val control = control ?: return
+         val chosen = id?.takeIf { it != AudioOutput.SYSTEM_DEFAULT_ID }
+         control.select(chosen)
++        // Never saved: starting the app must not take over a speaker by itself.
++        if (chosen?.startsWith(AudioOutput.CAST_ID_PREFIX) == true) return
+         val current = settings.userSettings.value
+         if (current.audioOutputId != chosen) settings.updateSettings(current.copy(audioOutputId = chosen))
+     }
+diff --git a/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/shell/output/AudioOutputButton.kt b/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/shell/output/AudioOutputButton.kt
+index a2f9bf5..46eccdc 100644
+--- a/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/shell/output/AudioOutputButton.kt
++++ b/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/shell/output/AudioOutputButton.kt
+@@ -19,6 +19,8 @@ package org.spotube.spotube.modules.shell.output
+ 
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.vector.ImageVector
+ import androidx.compose.ui.unit.dp
+@@ -32,6 +34,7 @@ import org.spotube.millennium.composables.MillenniumDropdownMenuLabel
+ import org.spotube.millennium.composables.MillenniumIconButton
+ import org.spotube.millennium.composables.MillenniumIconButtonStyle
+ import org.spotube.spotube.core.audioplayer.output.AudioOutputKind
++import org.spotube.spotube.core.discovery.rememberLocalNetworkPermissionRequester
+ import org.spotube.spotube.core.ui.component.AdaptiveDropdownBottomSheet
+ import org.spotube.spotube.core.ui.component.AdaptiveMenuItem
+ import org.spotube.spotube.core.ui.theming.AppIcon
+@@ -47,6 +50,7 @@ import spotube.composeapp.generated.resources.Res
+ import spotube.composeapp.generated.resources.audio_output_automatic
+ import spotube.composeapp.generated.resources.audio_output_kind_airplay
+ import spotube.composeapp.generated.resources.audio_output_kind_bluetooth
++import spotube.composeapp.generated.resources.audio_output_kind_cast
+ import spotube.composeapp.generated.resources.audio_output_kind_hdmi
+ import spotube.composeapp.generated.resources.audio_output_kind_other
+ import spotube.composeapp.generated.resources.audio_output_kind_speaker
+@@ -72,6 +76,11 @@ fun AudioOutputButton(
+         SystemAudioRoutePicker(contentDescription = description, modifier = modifier)
+         return
+     }
++    // The speaker loads the music from this phone, which Android only allows with this permission.
++    val pendingCastId = remember { mutableStateOf<String?>(null) }
++    val connectPending = { pendingCastId.value?.let(viewModel::select); pendingCastId.value = null }
++    val requestLocalNetworkPermission =
++        rememberLocalNetworkPermissionRequester(onAnswered = connectPending, onNotNeeded = connectPending)
+     val automatic = stringResource(Res.string.audio_output_automatic)
+     val kindLabels = AudioOutputKind.entries.associateWith { stringResource(it.label) }
+     val hasSystemDefaultFirst = state.items.firstOrNull()?.isSystemDefault == true
+@@ -94,7 +103,14 @@ fun AudioOutputButton(
+                 subtitle = if (item.isSystemDefault || item.name.isBlank()) null else kindLabels.getValue(item.kind),
+                 selected = item.selected,
+                 dividerBefore = hasSystemDefaultFirst && index == 1,
+-                onClick = { viewModel.select(item.id) })
++                onClick = {
++                    if (item.kind == AudioOutputKind.CAST) {
++                        pendingCastId.value = item.id
++                        requestLocalNetworkPermission()
++                    } else {
++                        viewModel.select(item.id)
++                    }
++                })
+         },
+         trigger = { open ->
+             MillenniumIconButton(style = style, onClick = open) {
+@@ -118,7 +134,7 @@ internal val AudioOutputKind.icon: ImageVector
+         AudioOutputKind.BLUETOOTH -> Iconsax.IconsaxBluetooth
+         AudioOutputKind.USB -> Iconsax.IconsaxExternalDrive
+         AudioOutputKind.HDMI -> Iconsax.IconsaxMonitor
+-        AudioOutputKind.AIRPLAY -> Iconsax.IconsaxAirdrop
++        AudioOutputKind.AIRPLAY, AudioOutputKind.CAST -> Iconsax.IconsaxAirdrop
+     }
+ 
+ internal val AudioOutputKind.label: StringResource
+@@ -129,5 +145,6 @@ internal val AudioOutputKind.label: StringResource
+         AudioOutputKind.USB -> Res.string.audio_output_kind_usb
+         AudioOutputKind.HDMI -> Res.string.audio_output_kind_hdmi
+         AudioOutputKind.AIRPLAY -> Res.string.audio_output_kind_airplay
++        AudioOutputKind.CAST -> Res.string.audio_output_kind_cast
+         AudioOutputKind.OTHER -> Res.string.audio_output_kind_other
+     }
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index df7563b..8f59339 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -54,6 +54,7 @@ feather-icons = "1.1.1"
+ lucide = "2.2.1"
+ kotlinx-datetime = "0.8.0"
+ media3 = "1.11.1"
++playServicesCast = "22.3.1"
+ androidx-datastore = "1.3.0"
+ spotube-gradle = "0.3.0"
+ cryptography = "0.6.0"
+@@ -149,6 +150,7 @@ media3-common = { group = "androidx.media3", name = "media3-common", version.ref
+ media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
+ media3-exoplayer-dash = { module = "androidx.media3:media3-exoplayer-dash", version.ref = "media3" }
+ media3-exoplayer-hls = { module = "androidx.media3:media3-exoplayer-hls", version.ref = "media3" }
++play-services-cast-framework = { module = "com.google.android.gms:play-services-cast-framework", version.ref = "playServicesCast" }
+ media3-session = { module = "androidx.media3:media3-session", version.ref = "media3" }
+ 
+ [plugins]
