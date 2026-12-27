@@ -1,0 +1,96 @@
+# Builds Spotube 6.3.0 for Android with the made-for-kids fix from
+# https://github.com/TeamNewPipe/NewPipeExtractor/pull/1597
+# Put this file in your own GitHub repository as .github/workflows/build-spotube.yml
+name: Build patched Spotube
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Get Spotube 6.3.0
+        uses: actions/checkout@v7
+        with:
+          repository: team-spotube/spotube
+          ref: 4f6b0c433c02f4423675760f90a76acf75ff488b
+          path: spotube
+          persist-credentials: false
+
+      - name: Get NewPipeExtractor 0.27.1
+        uses: actions/checkout@v7
+        with:
+          repository: TeamNewPipe/NewPipeExtractor
+          ref: 6ce85c1af05bbb854bae73f8936fd9f75bb8f9e1
+          path: extractor
+          persist-credentials: false
+
+      - name: Set up Java 17 and 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Apply the made-for-kids fix
+        working-directory: extractor
+        run: |
+          git fetch --depth 2 https://github.com/TeamNewPipe/NewPipeExtractor.git bada8e565528f18511f8141fed1e350ca6c48332
+          git cherry-pick --no-commit FETCH_HEAD
+          sed -i 's/version = "v0.27.1"/version = "v0.27.1-kids"/' build.gradle.kts
+          grep -q 'v0.27.1-kids' build.gradle.kts
+
+      - name: Build the patched extractor
+        working-directory: extractor
+        run: |
+          chmod +x gradlew
+          ./gradlew :extractor:publishReleasePublicationToMavenLocal
+
+      - name: Point Spotube at the patched extractor
+        working-directory: spotube
+        run: |
+          sed -i -e 's/^newpipeextractor = "v0.27.1"/newpipeextractor = "v0.27.1-kids"/' -e 's/com.github.teamnewpipe:NewPipeExtractor/net.newpipe:extractor/' gradle/libs.versions.toml
+          grep -q '^newpipeextractor = "v0.27.1-kids"' gradle/libs.versions.toml
+          grep -q '"net.newpipe:extractor"' gradle/libs.versions.toml
+
+      - name: Create a throwaway signing key
+        working-directory: spotube/composeApp
+        run: |
+          PASS=$(openssl rand -hex 16)
+          echo "::add-mask::$PASS"
+          keytool -genkeypair -keystore "$PWD/build-key.jks" -storepass "$PASS" -keypass "$PASS" -alias build -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Personal Spotube build"
+          printf '\nrelease.signing.storeFile=%s\nrelease.signing.storePassword=%s\nrelease.signing.keyAlias=build\nrelease.signing.keyPassword=%s\n' "$PWD/build-key.jks" "$PASS" "$PASS" >> local.properties
+
+      - name: Build the APK
+        working-directory: spotube
+        run: |
+          chmod +x gradlew
+          ./gradlew :composeApp:assembleNightlyRelease -Pnightly=true -PbuildNumber=50
+
+      - name: Check the fix is inside the APK
+        run: |
+          APK=$(find spotube/composeApp/build/outputs/apk -path '*elease*' -name '*.apk' -type f | head -1)
+          test -n "$APK"
+          mkdir dex
+          unzip -q "$APK" 'classes*.dex' -d dex
+          grep -qa 'IOS_PRODUCER' dex/*.dex
+          cp "$APK" Spotube-6.3.0-kids-fix.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Spotube-kids-fix
+          path: Spotube-6.3.0-kids-fix.apk
+          if-no-files-found: error
